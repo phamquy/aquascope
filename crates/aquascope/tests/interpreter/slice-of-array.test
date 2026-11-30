@@ -1,0 +1,15 @@
+// A slice of an array is the first to reach the array's memory when the array
+// is a constant, and reaches it through no `Vec` when it is a local or in a
+// `Box`.
+fn main() {
+  let constant: &[char] = &[' ', ','];
+  let constant_tail: &[i32] = &[1, 2, 3][1..];
+  let array = [4, 5, 6];
+  let whole: &[i32] = &array;
+  let tail: &[i32] = &array[1..];
+  let nested = [[7, 8], [9, 10]];
+  let row: &[i32] = &nested[1];
+  let boxed: Box<[i32]> = Box::new([11, 12, 13]);
+  let boxed_tail: &[i32] = &boxed[1..];
+  let n = boxed_tail.len() + constant.len() + constant_tail.len() + whole.len() + tail.len() + row.len();
+}

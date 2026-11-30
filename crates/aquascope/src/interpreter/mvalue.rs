@@ -210,6 +210,28 @@ impl<'tcx> Reader<'_, 'tcx> {
         unwritten => unwritten,
       })));
     }
+    // A slice reached other than through a `Vec`, such as a slice of a
+    // constant array or a `Box<[T]>`, is read as its elements. As with a
+    // `str`, they are read from the allocation's start, since a slice can
+    // start partway in, as `&[1, 2, 3][1..]` does.
+    if let TyKind::Slice(slice_el_ty) = el_ty.kind() {
+      let ecx = &self.ev.ecx;
+      let el_layout = ecx.layout_of(*slice_el_ty)?;
+      let stride = el_layout.size;
+      let len = base.meta().unwrap_meta().to_target_usize(ecx)?;
+      let count = if stride.bytes() == 0 {
+        len
+      } else if global {
+        alloc_size.bytes() / stride.bytes()
+      } else {
+        offset.bytes() / stride.bytes() + len
+      };
+      let start = base
+        .ptr()
+        .wrapping_signed_offset(-(offset.bytes() as i64), ecx);
+      let start = ecx.ptr_to_mplace(start, el_layout);
+      return self.read_array(start, stride, count, *slice_el_ty);
+    }
     interp_ok(match self.heap_alloc_kinds.last() {
       Some(HeapAllocKind::String { len }) => {
         let array = self.read_array(base, stride, *len, el_ty)?;
@@ -279,8 +301,21 @@ impl<'tcx> Reader<'_, 'tcx> {
       // the raw memory value into an understandable MValue.
       let global =
         matches!(memory_kind, MemoryKind::Machine(MiriMemoryKind::Global));
-      let mvalue =
-        self.read_alloc(mplace.clone(), offset, alloc_info.size, global)?;
+      // A stack slot is shown by its frame and its value here is not kept. A
+      // slice says nothing of the slot's type, which need not be an array of
+      // the slice's elements, so the slot is not read through one.
+      let mvalue = if matches!(memory_kind, MemoryKind::Stack)
+        && mplace.layout.ty.is_slice()
+      {
+        None
+      } else {
+        Some(self.read_alloc(
+          mplace.clone(),
+          offset,
+          alloc_info.size,
+          global,
+        )?)
+      };
 
       // Generate a corresponding `MMemorySegment` that locates the base allocation,
       // and a `TyAndLayout` that describes the allocation's entire layout.
@@ -308,9 +343,16 @@ impl<'tcx> Reader<'_, 'tcx> {
           // versus a reference to e.g. a portion of the heap data. Haven't verified whether
           // that property always holds.
           let index = memory_map.heap.locations.len();
-          memory_map.heap.locations.push(mvalue);
+          memory_map
+            .heap
+            .locations
+            .push(mvalue.expect("only a stack slot is not read"));
 
           let layout = match self.heap_alloc_kinds.last() {
+            // A slice's memory is read as its elements, whatever owns it.
+            _ if let TyKind::Slice(el_ty) = mplace.layout.ty.kind() => {
+              self.ev.ecx.layout_of(*el_ty)?
+            }
             Some(HeapAllocKind::Vec { el_ty, .. }) => *el_ty,
             // A `str` is laid out like a `String`'s buffer, as bytes.
             _ if mplace.layout.ty.is_str() => {

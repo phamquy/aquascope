@@ -5,7 +5,7 @@ use miri::{
 use rustc_abi::{FieldIdx, FieldsShape, Size};
 use rustc_middle::{
   mir::{Local, PlaceElem, interpret::Pointer},
-  ty::{AdtKind, FieldDef, TyKind, layout::TyAndLayout},
+  ty::{AdtKind, FieldDef, Ty, TyKind, layout::TyAndLayout},
 };
 
 pub trait OpTyExt<'tcx, M: Machine<'tcx>>: Sized {
@@ -50,16 +50,41 @@ struct AddressLocator<'a, 'tcx> {
   /// The start of the allocation that `target` is an offset into.
   start: Pointer<Option<miri::Provenance>>,
   target: u64,
+  /// The element type and the length of the slice the pointer is, if it is
+  /// one.
+  slice: Option<(Ty<'tcx>, u64)>,
   segments: Vec<PlaceElem<'tcx>>,
 }
 
 impl<'tcx> AddressLocator<'_, 'tcx> {
   fn locate(&mut self, layout: TyAndLayout<'tcx>, offset: u64) {
+    let ty = layout.ty;
+
+    // A slice of an array's elements is the range of them it covers, also
+    // when it starts where the array does.
+    if let TyKind::Array(el_ty, _) = ty.kind()
+      && let Some((slice_el_ty, len)) = self.slice
+      && *el_ty == slice_el_ty
+      && len > 0
+      && let FieldsShape::Array { stride, count } = layout.layout.fields()
+      && stride.bytes() > 0
+    {
+      let within = self.target - offset;
+      let from = within / stride.bytes();
+      if within.is_multiple_of(stride.bytes()) && from + len <= *count {
+        self.segments.push(PlaceElem::Subslice {
+          from,
+          to: from + len - 1,
+          from_end: false,
+        });
+        return;
+      }
+    }
+
     if offset == self.target {
       return;
     }
 
-    let ty = layout.ty;
     match ty.kind() {
       TyKind::Adt(adt_def, _) => {
         let def_id = adt_def.did();
@@ -151,6 +176,12 @@ pub fn locate_address_in_type<'tcx>(
       .ptr()
       .wrapping_signed_offset(-(target.bytes() as i64), ecx),
     target: target.bytes(),
+    slice: match (mplace.layout.ty.kind(), mplace.meta()) {
+      (TyKind::Slice(el_ty), MemPlaceMeta::Meta(len)) => {
+        Some((*el_ty, len.to_u64().unwrap()))
+      }
+      _ => None,
+    },
     segments: Vec::new(),
   };
 
