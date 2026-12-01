@@ -247,3 +247,65 @@ fn sum_chunks(data: &[u64]) -> u64 {
     assert_eq!(bodies, 3, "sum_chunks and its two closures");
   });
 }
+
+// Cargo's test profile compiles a crate with `--test`, which keeps the code
+// under `#[cfg(test)]`. The functions of a unit test module are then analysed
+// like any other, and the harness rustc generates adds no body of its own.
+#[test_log::test]
+fn a_test_modules_functions_are_analysed_in_a_test_build() {
+  let code = r#"
+pub fn double(v: Vec<i32>) -> Vec<i32> {
+  let mut out = v;
+  for x in out.iter_mut() {
+    *x *= 2;
+  }
+  out
+}
+
+#[cfg(test)]
+mod tests {
+  fn helper() -> String {
+    let s = String::from("test");
+    s
+  }
+
+  #[test]
+  fn doubles() {
+    let v = vec![1];
+    let d = super::double(v);
+    let r = &d;
+    assert_eq!(r.len(), helper().len() - 3);
+  }
+}
+"#;
+
+  let analysed = |args: String| {
+    let mut bodies = 0;
+    let mut with_steps = 0;
+    test_utils::compile(code, &args, false, |tcx| {
+      test_utils::for_each_body(tcx, |body_id, _| {
+        let output = match AquascopeAnalysis::run(tcx, body_id, false) {
+          Ok(output) => output,
+          Err(e) => panic!("the analysis failed: {e:?}"),
+        };
+        bodies += 1;
+        if !output.steps.is_empty() {
+          with_steps += 1;
+        }
+      });
+    });
+    (bodies, with_steps)
+  };
+
+  let sysroot = std::process::Command::new("rustc")
+    .args(["--print", "sysroot"])
+    .output()
+    .unwrap()
+    .stdout;
+  let sysroot = String::from_utf8(sysroot).unwrap().trim().to_owned();
+  assert_eq!(
+    analysed(format!("--crate-type lib --sysroot {sysroot}")),
+    (1, 1)
+  );
+  assert_eq!(analysed(format!("--test --sysroot {sysroot}")), (3, 3));
+}

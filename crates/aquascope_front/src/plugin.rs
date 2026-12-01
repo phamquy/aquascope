@@ -50,6 +50,11 @@ enum AquascopeCommand {
 
     #[clap(long)]
     show_flows: bool,
+
+    /// Check the crate in test mode, as `cargo check --profile test` does,
+    /// so that the functions of its `#[cfg(test)]` modules are analysed too.
+    #[clap(long)]
+    test_mode: bool,
   },
 
   Interpreter {
@@ -104,6 +109,20 @@ fn miri_build(
     "-Zalways-encode-mir".to_owned(),
   ]);
   (["--target".to_owned(), host.to_owned()], flags.join("\x1f"))
+}
+
+/// The Cargo arguments that check the crate in test mode, when `command` asks
+/// for it. A normal check leaves out the code under `#[cfg(test)]`, so the
+/// functions of a unit test module would get no result. The test profile
+/// compiles that code with the rest, and with the package's
+/// dev-dependencies, which is why it is not the default.
+fn test_mode_arguments(command: &AquascopeCommand) -> &'static [&'static str] {
+  match command {
+    AquascopeCommand::Permissions {
+      test_mode: true, ..
+    } => &["--profile", "test"],
+    _ => &[],
+  }
 }
 
 /// rustc_plugin's variable naming the crate its driver analyses; the driver
@@ -244,6 +263,7 @@ impl RustcPlugin for AquascopePlugin {
     if let Some(krate) = selected_binary_crate(cargo) {
       cargo.env(SPECIFIC_CRATE, krate);
     }
+    cargo.args(test_mode_arguments(&args.command));
 
     // Without Miri's standard library, the interpreter has nothing to run
     // with, so only then is every crate built for it.
@@ -425,6 +445,37 @@ mod tests {
     let args =
       AquascopePluginArgs::parse_from(["cargo-aquascope", "permissions"]);
     assert!(matches!(args.crate_filter(), CrateFilter::OnlyWorkspace));
+  }
+
+  #[test]
+  fn test_mode_checks_the_crate_with_the_test_profile() {
+    let command = |args: &[&str]| {
+      AquascopePluginArgs::parse_from(
+        ["cargo-aquascope"].iter().chain(args).copied(),
+      )
+      .command
+    };
+
+    let with =
+      command(&["--crate-of", "src/lib.rs", "permissions", "--test-mode"]);
+    assert_eq!(test_mode_arguments(&with), ["--profile", "test"]);
+    let whole_workspace = command(&["permissions", "--test-mode"]);
+    assert_eq!(test_mode_arguments(&whole_workspace), ["--profile", "test"]);
+
+    let without = command(&["--crate-of", "src/lib.rs", "permissions"]);
+    assert!(test_mode_arguments(&without).is_empty());
+    assert!(test_mode_arguments(&command(&["interpreter"])).is_empty());
+    assert!(test_mode_arguments(&command(&["preload"])).is_empty());
+
+    // Only the permissions analysis takes the option.
+    assert!(
+      AquascopePluginArgs::try_parse_from([
+        "cargo-aquascope",
+        "interpreter",
+        "--test-mode"
+      ])
+      .is_err()
+    );
   }
 
   #[test]
